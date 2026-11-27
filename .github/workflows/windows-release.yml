@@ -1,0 +1,513 @@
+# Eolla Windows 배포 파일 만들기(eolla-windows의 .github/workflows/build.yml에서 옮겨 왔다, EOLLA-171).
+# 이 저장소는 공개라 GitHub의 Windows 러너를 무료로 쓴다. 조직의 Actions 한도(비공개 저장소의 월 무료 시간)에 잡히지 않는다.
+# 코드는 비공개 저장소 hiddenlightyouth/eolla-windows를 읽기 전용 배포 키(비밀 값 EOLLA_WINDOWS_DEPLOY_KEY)로 받는다.
+# 이 파일의 로그와 확인 화면은 누구나 볼 수 있다. 소스나 비밀 값을 출력하는 단계를 넣지 않는다.
+#
+# 언제 도는가
+# 1. eolla-windows에 v 태그를 올리면, 그 저장소의 build 워크플로가 맥북 러너에서 테스트를 통과시킨 뒤 repository_dispatch(windows-release)로
+#    이 워크플로를 부른다(ref는 태그, publish는 true). 빌드, 실행 확인(smoke), 설치 확인이 통과하면 이 저장소의 Release로 공개한다.
+# 2. Actions 화면에서 직접 실행(workflow_dispatch)할 수 있다. ref에 eolla-windows의 브랜치나 태그를 넣는다. 공개는 publish를 켜고 ref가 v 태그일 때만 한다.
+#    PR 브랜치를 넣으면 공개 없이 Windows에서 빌드하고 켜 보는 확인만 한다.
+# 부르는 쪽(workflow_dispatch, repository_dispatch) 모두 이 저장소에 쓰기 권한이 있어야 하므로, 남이 이 워크플로를 돌릴 수 없다. pull_request로는 돌지 않는다.
+name: windows-release
+run-name: windows-release ${{ github.event.client_payload.ref || inputs.ref }}${{ (github.event.client_payload.publish || inputs.publish) && ' (공개)' || '' }}
+
+on:
+  repository_dispatch:
+    types: [windows-release]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'eolla-windows의 브랜치나 태그 (예: develop, v1.1.1)'
+        required: true
+        default: 'develop'
+      version:
+        description: '배포 버전. 비우면 v 태그에서 읽고, 태그가 아니면 1.0.0'
+        required: false
+        default: ''
+      publish:
+        description: 'Release로 공개 (ref가 v 태그일 때만)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# 같은 코드를 두 번 돌리지 않는다. 공개는 아래 package 작업의 concurrency로 한 번에 하나씩만 한다.
+concurrency:
+  group: windows-release-${{ github.event.client_payload.ref || inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  VELOPACK_VERSION: '1.2.161'
+  SOURCE_REF: ${{ github.event.client_payload.ref || inputs.ref }}
+  RELEASE_VERSION: ${{ github.event.client_payload.version || inputs.version }}
+  PUBLISH: ${{ github.event.client_payload.publish || inputs.publish }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    # x64는 smoke가 빌드해 켜 보므로 여기서는 ARM64만 빌드한다. 배포 때는 package가 두 아키텍처를 다시 빌드한다.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            platform: ARM64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: hiddenlightyouth/eolla-windows
+          ref: ${{ env.SOURCE_REF }}
+          ssh-key: ${{ secrets.EOLLA_WINDOWS_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: 버전 정하기
+        id: version
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_VERSION
+          if (-not $version -and $env:SOURCE_REF -match '^v\d') { $version = $env:SOURCE_REF.TrimStart('v') }
+          if (-not $version) { $version = '1.0.0' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: 앱 빌드 (self-contained)
+        run: >
+          dotnet publish src/Eolla.App/Eolla.App.csproj -c Release -r win-${{ matrix.arch }}
+          -p:Platform=${{ matrix.platform }} -p:Version=${{ steps.version.outputs.version }}
+          --self-contained -o publish/${{ matrix.arch }}
+      - name: 빌드 결과 확인
+        shell: pwsh
+        run: |
+          if (-not (Test-Path publish/${{ matrix.arch }}/Eolla.exe)) { throw 'Eolla.exe가 없습니다' }
+          if (-not (Test-Path publish/${{ matrix.arch }}/Resources/pet-models.json)) { throw 'Resources가 복사되지 않았습니다' }
+      # 빌드가 되는지만 본다. 결과물은 올리지 않는다. 조직의 Actions 저장 용량이 다 차서(2026-11-24, 2026-11-27)
+      # 아티팩트 올리기가 막히므로, 배포 파일은 package 작업이 직접 빌드해 만든다.
+
+  # 실행 확인: 빌드한 앱을 Windows에서 실제로 켜 본다. macOS 앱이 만든 저장 기록(시험 자료)을 넣고 켜서
+  # 바탕화면 펫이 뜨는지, 두 번째 실행이 관리 창을 여는지, 페이지마다(영어, 한국어) 화면이 그려지는지, 죽지 않는지 보고 화면을 찍어 남긴다.
+  # 마지막으로 기록을 지우고 켜서 첫 만남 화면을 찍고, 첫 만남의 버튼을 차례로 눌러(UI Automation) 펫이 생기는지, 내 펫과 홈을 오가도 괜찮은지 본다.
+  # 러너(Windows Server, 애니메이션 꺼짐)에서도 움직임 줄이기가 꺼져 있는지 debug.log로 보고, 디버그 창(--debug)을 찍는다.
+  # 앱은 이 작업에서 직접 빌드한다(아티팩트 저장 용량을 쓰지 않는다). 그래서 build를 기다리지 않고 나란히 돈다.
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: hiddenlightyouth/eolla-windows
+          ref: ${{ env.SOURCE_REF }}
+          ssh-key: ${{ secrets.EOLLA_WINDOWS_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: 앱 빌드 (x64)
+        run: dotnet publish src/Eolla.App/Eolla.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained -o app
+      # Windows PowerShell 5.1은 BOM 없는 스크립트를 ANSI로 읽어 한글이 깨지므로 이 단계의 글은 영어로만 쓴다.
+      - name: 켜고 화면 찍기
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $data = Join-Path $env:LOCALAPPDATA 'Eolla'
+          New-Item -ItemType Directory -Force -Path $data, shots | Out-Null
+          function Shot($name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save("shots/$name.png")
+            $graphics.Dispose(); $bitmap.Dispose()
+          }
+          function Run($name, $language, $arguments, $seconds) {
+            Set-Content -Path (Join-Path $data 'settings.json') -Value "{`"language`":`"$language`"}" -Encoding ascii
+            if ($arguments) { $process = Start-Process -FilePath app/Eolla.exe -ArgumentList $arguments -PassThru }
+            else { $process = Start-Process -FilePath app/Eolla.exe -PassThru }
+            Start-Sleep -Seconds $seconds
+            Shot $name
+            $alive = -not $process.HasExited
+            Write-Output "$name alive: $alive"
+            if ($alive) { Stop-Process -Id $process.Id -Force; Start-Sleep -Seconds 2 }
+            else { $script:failed = "$name exited early (exit code $($process.ExitCode))" }
+          }
+          $script:failed = $null
+          # The fixture pet has not seen the tutorial, so it would cover every page. Mark it seen here; step 4-2 walks through the tutorial.
+          $fixture = Get-Content tests/Eolla.Core.Tests/Fixtures/mac-habitat.json -Raw -Encoding UTF8
+          $seen = $fixture -replace '"preferences":\{', '"preferences":{"guideSeen":true,'
+          [System.IO.File]::WriteAllText((Join-Path $data 'habitat.json'), $seen, (New-Object System.Text.UTF8Encoding $false))
+          # 1. 창 없이 켜면 바탕화면 펫만 뜨고, 두 번째 실행이 관리 창을 연다.
+          Set-Content -Path (Join-Path $data 'settings.json') -Value '{"language":"en"}' -Encoding ascii
+          $first = Start-Process -FilePath app/Eolla.exe -PassThru
+          Start-Sleep -Seconds 12
+          Shot 'desktop-pet'
+          Start-Process -FilePath app/Eolla.exe
+          Start-Sleep -Seconds 8
+          Shot 'home-en'
+          if ($first.HasExited) { $script:failed = "first launch exited early (exit code $($first.ExitCode))" } else { Stop-Process -Id $first.Id -Force; Start-Sleep -Seconds 2 }
+          # The runner is Windows Server with animations off. The pet must still move (reduced motion only follows the system on client PCs).
+          $debugLog = Join-Path $data 'debug.log'
+          if (-not (Test-Path $debugLog)) { $script:failed = 'debug.log was not written' }
+          else {
+            Get-Content $debugLog | Select-Object -First 3
+            if (-not (Select-String -Path $debugLog -Pattern 'reduced motion False' -Quiet)) { $script:failed = 'reduced motion is on at start' }
+          }
+          # 2. 페이지마다 한국어로 찍는다.
+          foreach ($page in 'home', 'mypets', 'collection', 'odds', 'settings') { Run "ko-$page" 'ko' @('--page', $page) 10 }
+          Run 'en-collection' 'en' @('--page', 'collection') 10
+          Run 'ja-settings' 'ja' @('--page', 'settings') 10
+          Run 'zhHans-home' 'zh-Hans' @('--page', 'home') 10
+          Run 'zhHant-mypets' 'zh-Hant' @('--page', 'mypets') 10
+          Run 'en-settings' 'en' @('--page', 'settings') 10
+          # 3. 기록을 지우고 첫 만남.
+          Remove-Item (Join-Path $data 'habitat.json')
+          Run 'ko-onboarding' 'ko' $null 10
+          # 4. First meeting click-through, then My Pets and back Home (English). Onboarding buttons are pressed with UI Automation;
+          #    the top row buttons are clicked with the real mouse cursor, because they sit on the window's drag area and
+          #    UI Automation presses them even when a person's click would only drag the window.
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Mouse {
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+            public static void Click(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(150); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(80); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+          }
+          '@
+          function Find($process, $name) {
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Get-Date) -lt $deadline) {
+              if ($process.HasExited) { return $null }
+              $owner = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $process.Id)
+              $named = New-Object System.Windows.Automation.AndCondition(
+                (New-Object System.Windows.Automation.OrCondition(
+                  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name)),
+                  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $name)))),
+                (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+              foreach ($window in [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $owner)) {
+                $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $named)
+                if ($button -and $button.Current.IsEnabled) { return $button }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            return $null
+          }
+          function Press($process, $name) {
+            $button = Find $process $name
+            if (-not $button) { return $false }
+            try { $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+            catch { Write-Output "invoke '$name': $($_.Exception.Message)" }
+            return $true
+          }
+          function Click($process, $name) {
+            $button = Find $process $name
+            if (-not $button) { return $false }
+            $box = $button.Current.BoundingRectangle
+            [Mouse]::Click([int]($box.X + $box.Width / 2), [int]($box.Y + $box.Height / 2))
+            return $true
+          }
+          Set-Content -Path (Join-Path $data 'settings.json') -Value '{"language":"en"}' -Encoding ascii
+          $process = Start-Process -FilePath app/Eolla.exe -PassThru
+          Start-Sleep -Seconds 10
+          foreach ($step in @('Continue', 'OpenMyself', 'DontSend', 'GetStarted', 'MyPets', 'ClosePage')) {
+            $pressed = if ($step -in 'MyPets', 'ClosePage') { Click $process $step } else { Press $process $step }
+            if (-not $pressed) { $script:failed = "onboarding: could not press '$step' (exited: $($process.HasExited))"; break }
+            Start-Sleep -Seconds 4
+            Shot ('onboarding-' + $step)
+            if ($process.HasExited) { $script:failed = "onboarding: exited after '$step' (exit code $($process.ExitCode))"; break }
+          }
+          # The mouse click on the close button must bring the home top row back.
+          if (-not $script:failed -and -not (Find $process 'Settings')) { $script:failed = 'mouse click on the close button did not return Home' }
+          if (-not $script:failed -and -not (Test-Path (Join-Path $data 'habitat.json'))) { $script:failed = 'onboarding: no habitat.json after Get Started' }
+          if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+          Start-Sleep -Seconds 3
+          # 4-1. 첫 만남의 둘째, 셋째 단계를 언어마다 찍는다(버튼 글자가 잘리는지, 글꼴이 들어갔는지).
+          foreach ($language in 'ko', 'ja', 'zh-Hans', 'zh-Hant') {
+            if ($script:failed) { break }
+            Remove-Item -ErrorAction SilentlyContinue (Join-Path $data 'habitat.json')
+            Set-Content -Path (Join-Path $data 'settings.json') -Value "{`"language`":`"$language`"}" -Encoding ascii
+            $process = Start-Process -FilePath app/Eolla.exe -PassThru
+            Start-Sleep -Seconds 8
+            if (Press $process 'Continue') { Start-Sleep -Seconds 4; Shot "$language-onboarding-launch" } else { $script:failed = "$language onboarding: no Continue" }
+            if (-not $script:failed) {
+              if (Press $process 'OpenMyself') { Start-Sleep -Seconds 4; Shot "$language-onboarding-statistics" } else { $script:failed = "$language onboarding: no OpenMyself" }
+            }
+            if (-not $script:failed) {
+              if (Press $process 'DontSend') { Start-Sleep -Seconds 4; Shot "$language-onboarding-name" } else { $script:failed = "$language onboarding: no DontSend" }
+            }
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+            Start-Sleep -Seconds 2
+          }
+          # 4-2. Tutorial: a pet that has not seen it gets it 1.5 seconds after launch, with the main window opened and the desktop pet hidden.
+          #      Walk through every step with the buttons, then the save must remember it was seen.
+          if (-not $script:failed) {
+            [System.IO.File]::WriteAllText((Join-Path $data 'habitat.json'), $fixture, (New-Object System.Text.UTF8Encoding $false))
+            Set-Content -Path (Join-Path $data 'settings.json') -Value '{"language":"ko"}' -Encoding ascii
+            $process = Start-Process -FilePath app/Eolla.exe -PassThru
+            Start-Sleep -Seconds 8
+            Shot 'guide-intro'
+            $index = 0
+            foreach ($step in @('GuideStart', 'GuideNext', 'GuideNext', 'GuideNext', 'GuideNext', 'GuideNext', 'GuideDone')) {
+              $index++
+              if (-not (Press $process $step)) { $script:failed = "guide: could not press '$step' ($index) (exited: $($process.HasExited))"; break }
+              Start-Sleep -Seconds 2
+              Shot "guide-$index"
+            }
+            Start-Sleep -Seconds 1
+            if (-not $script:failed -and -not (Select-String -Path (Join-Path $data 'habitat.json') -Pattern '"guideSeen":true' -Quiet)) { $script:failed = 'guide: habitat.json does not remember the tutorial' }
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+            Start-Sleep -Seconds 2
+          }
+          # 5. Debug window.
+          if (-not $script:failed) { Run 'debug-window' 'ko' @('--debug') 10 }
+          $log = Join-Path $data 'crash.log'
+          if (Test-Path $log) { Get-Content $log; Copy-Item $log shots/; if (-not $script:failed) { $script:failed = 'crash.log was written' } }
+          if ($script:failed) {
+            # A native crash skips crash.log, so print what Windows recorded too.
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', '.NET Runtime', 'Windows Error Reporting' } -MaxEvents 6 -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Message | Out-String -Width 400 | Write-Output
+            throw $script:failed
+          }
+      - name: 100% 홈 무대에서 펫 교체와 부화 확인
+        shell: powershell
+        run: ./scripts/check-stage-on-runner.ps1 -Scale 100
+      # 화면 배율 확인: 러너 화면을 1920 x 1080, 150%로 바꾸고 한국어 화면을 찍는다. 100%에서만 확인하면
+      # 배율이 있는 노트북에서 무대의 펫이 커져 잘리는 문제를 놓친다(2026-11-20). 글꼴(Pretendard)이 들어갔는지도 이 화면으로 본다.
+      - name: 150% 배율로 찍기
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Display {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+              public short dmSpecVersion; public short dmDriverVersion; public short dmSize; public short dmDriverExtra; public int dmFields;
+              public int dmPositionX; public int dmPositionY; public int dmDisplayOrientation; public int dmDisplayFixedOutput;
+              public short dmColor; public short dmDuplex; public short dmYResolution; public short dmTTOption; public short dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+              public short dmLogPixels; public int dmBitsPerPel; public int dmPelsWidth; public int dmPelsHeight; public int dmDisplayFlags; public int dmDisplayFrequency;
+              public int dmICMMethod; public int dmICMIntent; public int dmMediaType; public int dmDitherType; public int dmReserved1; public int dmReserved2; public int dmPanningWidth; public int dmPanningHeight;
+            }
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool EnumDisplaySettings(string name, int mode, ref DEVMODE dm);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int ChangeDisplaySettings(ref DEVMODE dm, int flags);
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, IntPtr value, uint flags);
+            [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
+            public static int Resize(int width, int height) {
+              var dm = new DEVMODE(); dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+              EnumDisplaySettings(null, -1, ref dm);
+              dm.dmPelsWidth = width; dm.dmPelsHeight = height; dm.dmFields = 0x80000 | 0x100000;
+              return ChangeDisplaySettings(ref dm, 0);
+            }
+          }
+          '@
+          [Display]::SetProcessDPIAware() | Out-Null
+          Write-Output "resize: $([Display]::Resize(1920, 1080))"
+          # SPI_SETLOGICALDPIOVERRIDE: steps above the recommended scale (100% here), 2 steps = 150%.
+          [Display]::SystemParametersInfo(0x9F, 2, [IntPtr]::Zero, 1) | Out-Null
+          Start-Sleep -Seconds 4
+          Write-Output "screen: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds), system dpi: $([Display]::GetDpiForSystem())"
+          $data = Join-Path $env:LOCALAPPDATA 'Eolla'
+          New-Item -ItemType Directory -Force -Path $data, shots | Out-Null
+          # This process stays at the old DPI, so Screen.Bounds is scaled down. Capture the real 1920 x 1080 pixels.
+          function Shot($name) {
+            $bitmap = New-Object System.Drawing.Bitmap 1920, 1080
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen(0, 0, 0, 0, (New-Object System.Drawing.Size 1920, 1080))
+            $bitmap.Save("shots/$name.png")
+            $graphics.Dispose(); $bitmap.Dispose()
+          }
+          $failed = $null
+          function Run($name, $arguments, $seconds) {
+            Set-Content -Path (Join-Path $data 'settings.json') -Value '{"language":"ko"}' -Encoding ascii
+            if ($arguments) { $process = Start-Process -FilePath app/Eolla.exe -ArgumentList $arguments -PassThru }
+            else { $process = Start-Process -FilePath app/Eolla.exe -PassThru }
+            Start-Sleep -Seconds $seconds
+            Shot $name
+            if ($process.HasExited) { $script:failed = "$name exited early (exit code $($process.ExitCode))" }
+            else { Stop-Process -Id $process.Id -Force; Start-Sleep -Seconds 2 }
+          }
+          # Mark the tutorial seen so it does not cover the pages.
+          $seen = (Get-Content tests/Eolla.Core.Tests/Fixtures/mac-habitat.json -Raw -Encoding UTF8) -replace '"preferences":\{', '"preferences":{"guideSeen":true,'
+          [System.IO.File]::WriteAllText((Join-Path $data 'habitat.json'), $seen, (New-Object System.Text.UTF8Encoding $false))
+          foreach ($page in 'home', 'mypets', 'collection', 'odds', 'settings') { Run "scale150-$page" @('--page', $page) 10 }
+          Remove-Item (Join-Path $data 'habitat.json')
+          Run 'scale150-onboarding' $null 8
+          if (Test-Path (Join-Path $data 'crash.log')) { Get-Content (Join-Path $data 'crash.log'); $failed = 'crash.log was written at 150%' }
+          if ($failed) { throw $failed }
+      - name: 150% 홈 무대에서 펫 교체와 부화 확인
+        shell: powershell
+        run: ./scripts/check-stage-on-runner.ps1 -Scale 150
+      # 저장 용량이 차서 올리지 못해도 실행 확인 결과는 그대로 둔다. 무대 크기 판정은 로그에 숫자로 남는다.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        continue-on-error: true
+        with:
+          name: smoke-shots
+          path: shots
+          # 확인용이라 하루만 둔다. 조직의 Actions 저장 용량은 달마다 쌓인 양으로 재므로 오래 두면 금방 찬다(EOLLA-171).
+          retention-days: 1
+
+  # 배포 파일 만들기, 설치 확인, 공개를 한 작업에서 한다. 작업 사이에 아티팩트를 주고받으면 조직의 Actions 저장 용량이 찼을 때
+  # 배포가 통째로 막힌다(2026-11-27, v1.1.0, EOLLA-170). 그래서 이 작업이 두 아키텍처를 직접 빌드하고 Velopack으로 묶은 뒤,
+  # x64 Setup.exe를 이 러너에 실제로 설치해 보고, v 태그일 때만 공개 저장소 eolla-downloads의 Release에 올린다.
+  # smoke(빌드 폴더의 Eolla.exe를 켠다)와 build가 통과해야 시작한다.
+  package:
+    needs: [build, smoke]
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    concurrency:
+      group: public-windows-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: hiddenlightyouth/eolla-windows
+          ref: ${{ env.SOURCE_REF }}
+          ssh-key: ${{ secrets.EOLLA_WINDOWS_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: 버전 정하기
+        id: version
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_VERSION
+          if (-not $version -and $env:SOURCE_REF -match '^v\d') { $version = $env:SOURCE_REF.TrimStart('v') }
+          if (-not $version) { $version = '1.0.0' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: 앱 빌드 (x64, ARM64, self-contained)
+        shell: pwsh
+        run: |
+          foreach ($target in @(@{ Arch = 'x64'; Platform = 'x64' }, @{ Arch = 'arm64'; Platform = 'ARM64' })) {
+            $arch = $target.Arch
+            dotnet publish src/Eolla.App/Eolla.App.csproj -c Release -r "win-$arch" "-p:Platform=$($target.Platform)" `
+              "-p:Version=${{ steps.version.outputs.version }}" --self-contained -o "publish/$arch"
+            if ($LASTEXITCODE -ne 0) { throw "$arch 빌드에 실패했습니다" }
+            if (-not (Test-Path "publish/$arch/Eolla.exe")) { throw "$arch Eolla.exe가 없습니다" }
+            if (-not (Test-Path "publish/$arch/Resources/pet-models.json")) { throw "$arch Resources가 복사되지 않았습니다" }
+          }
+      - name: 서명 인증서 꺼내기
+        id: cert
+        shell: pwsh
+        env:
+          PFX: ${{ secrets.WINDOWS_PFX_BASE64 }}
+        run: |
+          if ($env:PFX) {
+            [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\eolla.pfx", [Convert]::FromBase64String($env:PFX))
+            "signed=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Output '서명 인증서가 없어 서명 없이 만듭니다(SmartScreen 경고가 뜹니다).'
+            "signed=false" >> $env:GITHUB_OUTPUT
+          }
+      - name: Velopack 설치
+        run: dotnet tool install -g vpk --version ${{ env.VELOPACK_VERSION }}
+      # vpk는 이전 .NET용으로 나온 도구라 러너에 있는 가장 새 .NET(11)에서 돌게 한다.
+      # 결과는 packages/releases-<아키텍처>에 둔다. scripts/publish-windows.py가 이 자리를 읽는다.
+      - name: 배포 파일 만들기
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          foreach ($arch in @('x64', 'arm64')) {
+            $arguments = @(
+              'pack', '--packId', 'dev.hidly.eolla', '--packVersion', '${{ steps.version.outputs.version }}',
+              '--packDir', "publish/$arch", '--mainExe', 'Eolla.exe', '--packTitle', 'Eolla',
+              '--packAuthors', 'HIDDENLIGHTYOUTH', '--icon', 'src/Eolla.App/Assets/eolla.ico',
+              '--channel', "win-$arch", '--runtime', "win-$arch", '--outputDir', "packages/releases-$arch"
+            )
+            if ('${{ steps.cert.outputs.signed }}' -eq 'true') {
+              $arguments += @('--signParams', "/fd sha256 /td sha256 /tr http://timestamp.digicert.com /f `"$env:RUNNER_TEMP\eolla.pfx`" /p `"$env:PFX_PASSWORD`"")
+            }
+            vpk @arguments
+            if ($LASTEXITCODE -ne 0) { throw "$arch 배포 파일을 만들지 못했습니다" }
+            Get-ChildItem "packages/releases-$arch" | ForEach-Object { "$($_.Name) $($_.Length)" }
+          }
+      - name: 인증서 지우기
+        if: always()
+        shell: pwsh
+        run: Remove-Item -ErrorAction SilentlyContinue "$env:RUNNER_TEMP\eolla.pfx"
+      # 설치 확인: 사람이 받는 x64 Setup.exe를 이 러너에 실제로 설치하고, 설치 뒤 앱이 살아 있는지와 첫 만남 창이 뜨는지 본다.
+      # smoke는 빌드 폴더의 Eolla.exe를 켜므로 Velopack 설치 경로(바로가기, 실행 스텁, current 폴더)는 여기서만 확인한다.
+      # Windows PowerShell 5.1은 BOM 없는 스크립트를 ANSI로 읽어 한글이 깨지므로 이 단계의 글은 영어로만 쓴다.
+      - name: 설치하고 켜기
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+          New-Item -ItemType Directory -Force -Path shots | Out-Null
+          function Shot($name) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save("shots/$name.png")
+            $graphics.Dispose(); $bitmap.Dispose()
+          }
+          function Report {
+            $root = Join-Path $env:LOCALAPPDATA 'dev.hidly.eolla'
+            Write-Output '--- install folder'
+            if (Test-Path $root) { Get-ChildItem $root -Recurse -Depth 1 | Select-Object -First 60 | ForEach-Object { $_.FullName } }
+            foreach ($log in @(Get-ChildItem $root, (Join-Path $env:LOCALAPPDATA 'Eolla'), $env:TEMP -Filter '*.log' -Recurse -Depth 1 -ErrorAction SilentlyContinue)) {
+              Write-Output "--- $($log.FullName)"; Get-Content $log.FullName -Tail 80; Copy-Item $log.FullName shots/ -ErrorAction SilentlyContinue
+            }
+            Write-Output '--- processes'
+            Get-Process | Where-Object { $_.ProcessName -match 'Eolla|Setup|Update' } | Format-Table Id, ProcessName, Path -AutoSize | Out-String -Width 300 | Write-Output
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', '.NET Runtime', 'Windows Error Reporting' } -MaxEvents 6 -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Message | Out-String -Width 400 | Write-Output
+          }
+          # Korean screen, so the shot also shows whether Pretendard loads in the installed app.
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:LOCALAPPDATA 'Eolla') | Out-Null
+          Set-Content -Path (Join-Path $env:LOCALAPPDATA 'Eolla\settings.json') -Value '{"language":"ko"}' -Encoding ascii
+          $setup = Start-Process -FilePath packages/releases-x64/dev.hidly.eolla-win-x64-Setup.exe -PassThru
+          if (-not $setup.WaitForExit(300000)) { Report; throw 'Setup.exe did not finish in 5 minutes' }
+          Write-Output "setup exit code: $($setup.ExitCode)"
+          Start-Sleep -Seconds 15
+          Shot 'after-setup'
+          # Setup should start the app by itself. If it did not, start it the way the Start menu shortcut does.
+          $app = Get-Process -Name Eolla -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $app) {
+            Write-Output 'Setup did not start the app. Starting the installed stub.'
+            $shortcut = Get-ChildItem (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs') -Filter 'Eolla*.lnk' -Recurse | Select-Object -First 1
+            if ($shortcut) { Write-Output "shortcut: $($shortcut.FullName)"; Start-Process -FilePath $shortcut.FullName }
+            else { Start-Process -FilePath (Join-Path $env:LOCALAPPDATA 'dev.hidly.eolla\Eolla.exe') }
+            Start-Sleep -Seconds 15
+            Shot 'after-start'
+            $app = Get-Process -Name Eolla -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          $failed = $null
+          if (-not $app) { $failed = 'the installed app is not running' }
+          else {
+            # No pet yet, so the first meeting window must be on screen.
+            $owner = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $app.Id)
+            $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $owner)
+            Write-Output "windows: $($windows.Count)"
+            foreach ($window in $windows) { Write-Output "window: '$($window.Current.Name)' $($window.Current.BoundingRectangle)" }
+            if ($windows.Count -eq 0) { $failed = 'the installed app shows no window' }
+          }
+          if (Test-Path (Join-Path $env:LOCALAPPDATA 'Eolla\crash.log')) { $failed = 'crash.log was written' }
+          Report
+          if ($failed) { throw $failed }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        continue-on-error: true
+        with:
+          name: install-shots
+          path: shots
+          # 확인용이라 하루만 둔다. 조직의 Actions 저장 용량은 달마다 쌓인 양으로 재므로 오래 두면 금방 찬다(EOLLA-171).
+          retention-days: 1
+      # 설치 확인까지 통과한 파일만 공개한다. publish가 켜져 있고 받은 코드가 v 태그일 때만 한다.
+      # 이 저장소의 Release에 올리므로 작업의 GITHUB_TOKEN(contents: write)으로 충분하다.
+      - name: Windows 설치 파일과 업데이트 공개
+        if: env.PUBLISH == 'true' && startsWith(env.SOURCE_REF, 'v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/publish-windows.py packages '${{ steps.version.outputs.version }}'
+          if ($LASTEXITCODE -ne 0) { throw '공개하지 못했습니다' }
